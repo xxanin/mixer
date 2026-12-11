@@ -23,7 +23,15 @@ outputs tho).
 
 ## Install
 
-Download `Mixer.zip` from
+With [Homebrew](https://brew.sh):
+
+```sh
+brew tap xxanin/tap
+brew trust xxanin/tap
+brew install --cask xxanin/tap/mixer
+```
+
+Or download `Mixer.zip` from
 [Releases](https://github.com/xxanin/mixer/releases), unzip it and move
 `Mixer.app` to Applications. It isn't notarized, so macOS blocks the first
 launch. You can remove the quarantine flag like this:
