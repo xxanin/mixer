@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>Mixer</string>
     <key>CFBundleIdentifier</key>
-    <string>app.mixer.menubar</string>
+    <string>io.github.xxanin.mixer</string>
     <key>CFBundleExecutable</key>
     <string>Mixer</string>
     <key>CFBundleIconFile</key>

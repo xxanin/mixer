@@ -2,11 +2,10 @@ APP     := build/Mixer.app
 BIN     := .build/release/Mixer
 ICON    := Resources/AppIcon.icns
 INSTALL := $(HOME)/Applications/Mixer.app
-# A stable identity keeps Accessibility and audio access across rebuilds
-# (ad-hoc signatures change every build). SIGN=- signs ad-hoc instead.
-SIGN    ?= Local Code Signing
+# A stable self-signed identity keeps Accessibility and audio access across rebuilds; ad hoc otherwise.
+SIGN    ?= $(shell security find-identity -p codesigning 2>/dev/null | grep -q '"Local Code Signing"' && echo "Local Code Signing" || echo -)
 
-.PHONY: all app build run install uninstall clean selftest icon
+.PHONY: all app build run install uninstall clean selftest icon dist
 
 all: app
 
@@ -26,6 +25,11 @@ app: build $(ICON)
 	cp $(ICON) $(APP)/Contents/Resources/AppIcon.icns
 	codesign --force --sign "$(SIGN)" --timestamp=none $(APP)
 	@echo "Built $(APP)"
+
+dist: app
+	rm -f build/Mixer.zip
+	ditto -c -k --keepParent $(APP) build/Mixer.zip
+	@echo "Built build/Mixer.zip"
 
 selftest: build
 	$(BIN) --selftest
