@@ -1,16 +1,15 @@
 import AppKit
 
-/// The status item and its menu: the output's software volume when its device
-/// has no volume control, then one row per app that is playing (or has a
-/// non-default volume), each with a mute button and a slider.
 final class MenuController: NSObject, NSMenuDelegate {
     private let mixer: Mixer
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var icons: [String: NSImage] = [:]
+    // Tighter than squareLength's padding.
+    private static let glyphPadding: CGFloat = 6
+    private static let appIconSize: CGFloat = 20
     var onClassicHUDChange: (() -> Void)?
 
-    /// The pre-Tahoe HUD layout, for volume on every output and built-in brightness.
     static var classicHUD: Bool { UserDefaults.standard.bool(forKey: "classicHUD") }
 
     init(mixer: Mixer) {
@@ -18,18 +17,22 @@ final class MenuController: NSObject, NSMenuDelegate {
         super.init()
         let glyph = Self.glyph()
         item.button?.image = glyph
-        item.length = glyph.size.width + 6  // tighter than squareLength's padding
+        item.length = glyph.size.width + Self.glyphPadding
         menu.delegate = self
         item.menu = menu
     }
 
-    /// Three faders echoing the app icon; template so it follows the menubar tint.
+    private static let glyphSize = NSSize(width: 14, height: 16)
+    private static let faderLevels: [CGFloat] = [0.38, 0.85, 0.6]
+    private static let faderSpacing: CGFloat = 5
+    private static let faderTravel: CGFloat = 12
+    private static let emptyTrackAlpha: CGFloat = 0.35
+
     private static func glyph() -> NSImage {
-        let image = NSImage(size: NSSize(width: 14, height: 16), flipped: false) { _ in
-            let levels: [CGFloat] = [0.38, 0.85, 0.6]
-            for (i, level) in levels.enumerated() {
-                let x = 2 + CGFloat(i) * 5, knobY = 2 + 12 * level
-                NSColor.black.withAlphaComponent(0.35).setFill()
+        let image = NSImage(size: glyphSize, flipped: false) { _ in
+            for (index, level) in faderLevels.enumerated() {
+                let x = 2 + CGFloat(index) * faderSpacing, knobY = 2 + faderTravel * level
+                NSColor.black.withAlphaComponent(emptyTrackAlpha).setFill()
                 NSBezierPath(roundedRect: NSRect(x: x - 0.75, y: knobY, width: 1.5, height: 14 - knobY),
                              xRadius: 0.75, yRadius: 0.75).fill()
                 NSColor.black.setFill()
@@ -98,7 +101,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         if let cached = icons[app.key] { return cached }
         let image = app.iconPath.map { NSWorkspace.shared.icon(forFile: $0) }
             ?? NSImage(systemSymbolName: "app", accessibilityDescription: nil)!
-        image.size = NSSize(width: 20, height: 20)
+        image.size = NSSize(width: Self.appIconSize, height: Self.appIconSize)
         icons[app.key] = image
         return image
     }
@@ -112,6 +115,9 @@ private final class VolumeRow: NSView {
     private let slider: NSSlider
     private let percent = NSTextField(labelWithString: "")
     private let mute: NSButton
+    private static let rowSize = NSSize(width: 280, height: 46)
+    private static let detentTolerance: Float = 0.03
+    private static let mutedIconAlpha: CGFloat = 0.35
 
     init(name: String, icon: NSImage, max: Float, detent: Bool, get: @escaping () -> Float,
          set: @escaping (Float) -> Void, onMute: @escaping () -> Void) {
@@ -121,7 +127,7 @@ private final class VolumeRow: NSView {
         self.detent = detent
         slider = NSSlider(value: Double(get()), minValue: 0, maxValue: Double(max), target: nil, action: nil)
         mute = NSButton(image: icon, target: nil, action: nil)
-        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 46))
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.rowSize.width, height: Self.rowSize.height))
 
         mute.isBordered = false
         mute.imagePosition = .imageOnly
@@ -154,7 +160,7 @@ private final class VolumeRow: NSView {
 
     @objc private func slide() {
         var value = Float(slider.doubleValue)
-        if detent, abs(value - 1) < 0.03 { value = 1 }  // detent at 100%
+        if detent, abs(value - 1) < Self.detentTolerance { value = 1 }
         set(value)
         refresh()
     }
@@ -168,6 +174,6 @@ private final class VolumeRow: NSView {
     private func refresh() {
         let gain = get()
         percent.stringValue = gain == 0 ? "Muted" : "\(Int((gain * 100).rounded()))%"
-        mute.alphaValue = gain == 0 ? 0.35 : 1
+        mute.alphaValue = gain == 0 ? Self.mutedIconAlpha : 1
     }
 }

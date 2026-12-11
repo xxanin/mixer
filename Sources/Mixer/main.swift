@@ -23,8 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mixer.onOutputChange = { [unowned self] in update() }
         menu.onClassicHUDChange = { [unowned self] in update() }
         update()
-        // BetterDisplay's own OSD is off; with "OSD integration notification" on it
-        // reports DDC brightness changes here instead.
+        // With BetterDisplay's "OSD integration notification" on, DDC brightness changes arrive here.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(betterDisplayOSD), name: .init("com.betterdisplay.BetterDisplay.osd"),
             object: nil, suspensionBehavior: .deliverImmediately)
@@ -43,10 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keys.isEnabled = MenuController.classicHUD || mixer.output != nil
     }
 
-    /// Volume keys: always with the classic HUD, otherwise only for Mixer's software volume.
-    /// Brightness keys: with the classic HUD, for a display macOS can dim; any other
-    /// (DDC monitors) is left to BetterDisplay, which reports back through its OSD notification.
-    /// Keyboard brightness keys: with the classic HUD, for the built-in backlight.
+    // Brightness keys for displays macOS can't dim (DDC monitors) are left to BetterDisplay.
     private func handle(_ key: VolumeKeys.Key, down: Bool, fine: Bool) -> Bool {
         switch key {
         case .brightnessUp, .brightnessDown:

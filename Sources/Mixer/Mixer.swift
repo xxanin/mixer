@@ -2,25 +2,31 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 
-/// Owns per-app gains and the taps that apply them. An app at 100% has no tap at
-/// all, so it costs nothing and its audio path is untouched.
-///
-/// It also stands in for the volume control of an output device that has none
-/// (DisplayPort/HDMI audio): one system-wide tap scales everything that isn't
-/// already going through an app tap. That tap exists only while such a device
-/// is the output and below 100%, so devices with their own volume never pay for it.
+// An app at 100% has no tap at all, so its audio path is untouched. An output without volume control
+// gets one system-wide tap, only while it is the default output and below 100%.
 final class Mixer {
     static let maxGain: Float = 1.5
-    static let volumeSteps: Float = 16  // chiclets in the system volume HUD
+    static let volumeSteps: Float = 16
+    private static let fineStepsPerStep: Float = 4
+    private static let gridTolerance: Float = 0.01
+    private static let outputTapReleaseDelay: Double = 2
+    private static let rescanDelay = 0.1
 
-    /// Slider position to gain: a cubic taper, so every slider and the keys feel
-    /// like a real volume control (and like PipeWire's).
+    // A cubic taper makes sliders and keys feel like a real volume control (as in PipeWire).
     static func taper(_ position: Float) -> Float { position * position * position }
 
-    struct Output { let device: AudioObjectID; let uid, name: String }
+    struct Output {
+        let device: AudioObjectID
+        let uid: String
+        let name: String
+    }
+
+    struct Volume {
+        let value: Float
+        let muted: Bool
+    }
 
     private(set) var apps: [AudioApp] = []
-    /// The default output device while it has no volume control of its own.
     private(set) var output: Output?
     var onOutputChange: (() -> Void)?
 
@@ -32,7 +38,7 @@ final class Mixer {
     private var deviceListeners: [AudioObjectID: HAL.Listener] = [:]
     private var gains: [String: Float]
     private var unmuted: [String: Float] = [:]
-    private var volumes: [String: Float]  // by device UID
+    private var volumesByDeviceUID: [String: Float]
     private var muted: Set<String>
     private var listeners: [HAL.Listener] = []
     private var rescanQueued = false
@@ -41,7 +47,7 @@ final class Mixer {
     init() {
         let defaults = UserDefaults.standard
         gains = (defaults.dictionary(forKey: defaultsKey) as? [String: Double] ?? [:]).mapValues { Float($0) }
-        volumes = (defaults.dictionary(forKey: volumesKey) as? [String: Double] ?? [:]).mapValues { Float($0) }
+        volumesByDeviceUID = (defaults.dictionary(forKey: volumesKey) as? [String: Double] ?? [:]).mapValues { Float($0) }
         muted = Set(defaults.stringArray(forKey: mutedKey) ?? [])
         rescan()
         refreshOutput()
@@ -76,32 +82,30 @@ final class Mixer {
         }
     }
 
-    var outputVolume: Float { output.map { volumes[$0.uid] ?? 1 } ?? 1 }
+    var outputVolume: Float { output.map { volumesByDeviceUID[$0.uid] ?? 1 } ?? 1 }
     var outputMuted: Bool { output.map { muted.contains($0.uid) } ?? false }
 
     func setOutputVolume(_ value: Float) {
         guard let output else { return }
         let value = min(max(value, 0), 1)
-        volumes[output.uid] = value == 1 ? nil : value
+        volumesByDeviceUID[output.uid] = value == 1 ? nil : value
         muted.remove(output.uid)
         applyOutput()
     }
 
-    /// A key press: one HUD chiclet, or a quarter of one when `fine`,
-    /// snapping to the grid like the system volume does.
+    // Snaps to the HUD's chiclet grid like the system volume does.
     static func step(_ value: Float, up: Bool, fine: Bool) -> Float {
-        let steps = fine ? volumeSteps * 4 : volumeSteps
+        let steps = fine ? volumeSteps * fineStepsPerStep : volumeSteps
         let position = value * steps
-        return min(max((up ? (position + 0.01).rounded(.down) + 1 : (position - 0.01).rounded(.up) - 1) / steps, 0), 1)
+        let next = up ? (position + gridTolerance).rounded(.down) + 1 : (position - gridTolerance).rounded(.up) - 1
+        return min(max(next / steps, 0), 1)
     }
 
-    /// The default output's volume: Mixer's own for a device without volume
-    /// control, the device's otherwise.
-    var volume: (value: Float, muted: Bool) {
-        if output != nil { return (outputVolume, outputMuted) }
+    var volume: Volume {
+        if output != nil { return Volume(value: outputVolume, muted: outputMuted) }
         let device = HAL.defaultOutputDevice, scope = kAudioObjectPropertyScopeOutput
-        return (HAL.value(device, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, Float32(0), scope),
-                HAL.value(device, kAudioDevicePropertyMute, UInt32(0), scope) != 0)
+        return Volume(value: HAL.value(device, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, Float32(0), scope),
+                      muted: HAL.value(device, kAudioDevicePropertyMute, UInt32(0), scope) != 0)
     }
 
     func stepVolume(up: Bool, fine: Bool) {
@@ -131,14 +135,12 @@ final class Mixer {
         save()
     }
 
-    /// Called when the menu closes: drop taps for apps back at 100% and persist.
     func settle() {
         for key in taps.keys where gains[key] == nil { taps[key] = nil }
         updateExclusions()
         save()
     }
 
-    /// Refreshes playing state; cheap enough to call every time the menu opens.
     func rescan() {
         apps = AudioApps.scan()
         let live = Dictionary(uniqueKeysWithValues: apps.map { ($0.key, $0) })
@@ -157,9 +159,10 @@ final class Mixer {
         outputTap = nil
     }
 
-    /// The gain the output volume applies.
     private var outputGain: Float {
-        output == nil ? 1 : outputMuted ? 0 : Self.taper(outputVolume)
+        if output == nil { return 1 }
+        if outputMuted { return 0 }
+        return Self.taper(outputVolume)
     }
 
     private func refreshOutput() {
@@ -184,10 +187,9 @@ final class Mixer {
             if outputTap == nil { startOutputTap(on: output) }
             outputTap?.setGain(gain)
         } else if outputTap != nil {
-            // Back at 100%: drop the tap once the volume keys have settled.
             let work = DispatchWorkItem { [weak self] in self?.outputTap = nil }
             outputSettle = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.outputTapReleaseDelay, execute: work)
         }
     }
 
@@ -201,9 +203,8 @@ final class Mixer {
         outputTap = tap
     }
 
-    /// Mixer's own playback, apps with their own tap (already scaled by the
-    /// output gain) and apps playing to another device stay out of the
-    /// system-wide tap.
+    // deviceUID doesn't scope a global tap, so apps playing to another device are excluded here,
+    // along with Mixer's own playback and apps already scaled by their own tap.
     private var excluded: [AudioObjectID] {
         let tapped = Set(apps.filter { taps[$0.key] != nil }.flatMap(\.objects))
         return [HAL.ownProcess] + apps.flatMap(\.objects).filter { object in
@@ -215,7 +216,6 @@ final class Mixer {
     private func updateExclusions() {
         guard let outputTap else { return deviceListeners.removeAll() }
         outputTap.setObjects(excluded)
-        // Re-check whenever an app moves between devices.
         deviceListeners = Dictionary(uniqueKeysWithValues: apps.flatMap(\.objects).map { object in
             (object, deviceListeners[object]
                 ?? HAL.listen(object, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput) { [weak self] in
@@ -242,11 +242,11 @@ final class Mixer {
         for tap in taps.values { tap.attach(to: device) }
     }
 
-    /// Process lists change in bursts (a browser tab spawns several helpers).
+    // Process lists change in bursts: a browser tab spawns several helpers.
     private func queueRescan() {
         guard !rescanQueued else { return }
         rescanQueued = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rescanDelay) { [weak self] in
             self?.rescanQueued = false
             self?.rescan()
         }
@@ -255,7 +255,7 @@ final class Mixer {
     private func save() {
         let defaults = UserDefaults.standard
         defaults.set(gains.mapValues { Double($0) }, forKey: defaultsKey)
-        defaults.set(volumes.mapValues { Double($0) }, forKey: volumesKey)
+        defaults.set(volumesByDeviceUID.mapValues { Double($0) }, forKey: volumesKey)
         defaults.set(muted.sorted(), forKey: mutedKey)
     }
 }

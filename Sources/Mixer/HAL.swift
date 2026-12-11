@@ -1,9 +1,9 @@
 import AudioToolbox
 import CoreAudio
 
-/// Thin helpers over the Core Audio HAL property API.
 enum HAL {
     static let system = AudioObjectID(kAudioObjectSystemObject)
+    private static let bufferListAlignment = 16
 
     static func address(_ selector: AudioObjectPropertySelector,
                         _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
@@ -43,12 +43,11 @@ enum HAL {
         return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
     }
 
-    /// Number of stream buffers a device exposes in the given scope.
     static func bufferCount(_ device: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
         var addr = address(kAudioDevicePropertyStreamConfiguration, scope)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 16)
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: bufferListAlignment)
         defer { raw.deallocate() }
         guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, raw) == noErr else { return 0 }
         return Int(raw.assumingMemoryBound(to: AudioBufferList.self).pointee.mNumberBuffers)
@@ -58,7 +57,7 @@ enum HAL {
         value(system, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(kAudioObjectUnknown))
     }
 
-    /// Whether macOS can set the device's volume (DisplayPort/HDMI audio usually can't).
+    // DisplayPort and HDMI audio usually have no settable volume.
     static func hasVolume(_ device: AudioObjectID) -> Bool {
         var addr = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
         var settable: DarwinBoolean = false
@@ -66,8 +65,7 @@ enum HAL {
             && AudioObjectIsPropertySettable(device, &addr, &settable) == noErr && settable.boolValue
     }
 
-    /// This process's own audio process object, so system-wide taps can leave out
-    /// the audio Mixer itself plays.
+    // Lets system-wide taps leave out the audio Mixer itself plays.
     static let ownProcess: AudioObjectID = {
         var addr = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var pid = getpid()
@@ -77,7 +75,6 @@ enum HAL {
         return object
     }()
 
-    /// Registers a listener delivered on the main queue. Returns a token that removes it.
     @discardableResult
     static func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,

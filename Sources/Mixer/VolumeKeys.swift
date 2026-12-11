@@ -1,30 +1,42 @@
 import AppKit
 
-/// Takes over the volume keys while the output device has no volume control,
-/// where macOS would only show its greyed-out banner, and the volume and
-/// display and keyboard brightness keys while the classic HUD is on. The
-/// event tap exists only in those states, so otherwise the keys never pass
-/// through Mixer. It sits at the HID level, ahead of every session tap:
-/// BetterDisplay's media-key tap, re-created later, would otherwise swallow
-/// the keys before Mixer sees them.
+// The tap sits at the HID level, ahead of every session tap, so BetterDisplay's media-key tap
+// can't swallow the keys first.
 final class VolumeKeys {
     enum Key { case up, down, mute, brightnessUp, brightnessDown, keyboardUp, keyboardDown }
 
-    /// Called for key down (and repeats) and key up; returns whether Mixer takes the key.
+    private static let systemDefinedEventType: CGEventMask = 14
+    private static let auxControlButtonsSubtype = 8
+    private static let soundUp = 0
+    private static let soundDown = 1
+    private static let mute = 7
+    private static let brightnessUp = 2
+    private static let brightnessDown = 3
+    private static let illuminationUp = 21
+    private static let illuminationDown = 22
+    private static let keyCodeMask = 0xFFFF_0000
+    private static let keyCodeShift = 16
+    private static let keyStateMask = 0xFF00
+    private static let keyStateShift = 8
+    private static let keyDownState = 0xA
+    private static let accessibilityGrantDelay = 0.5
+
     private let handler: (Key, _ down: Bool, _ fine: Bool) -> Bool
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var trustObserver: NSObjectProtocol?
 
     var isEnabled = false {
-        didSet { isEnabled ? install() : remove() }
+        didSet {
+            if isEnabled { install() } else { remove() }
+        }
     }
 
     init(handler: @escaping (Key, _ down: Bool, _ fine: Bool) -> Bool) { self.handler = handler }
 
     private func install() {
         guard tap == nil else { return }
-        let systemDefined = CGEventMask(1) << 14  // NX_SYSDEFINED: media keys
+        let systemDefined = CGEventMask(1) << Self.systemDefinedEventType
         guard let port = CGEvent.tapCreate(
             tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: systemDefined,
@@ -46,17 +58,17 @@ final class VolumeKeys {
         source = nil
     }
 
-    /// Event taps need Accessibility access: ask once, then retry when it changes.
     private func requestAccess() {
         guard trustObserver == nil else { return }
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
         trustObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main
         ) { [weak self] _ in
-            // Posted slightly before the new permission takes effect.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // Posted slightly before the new permission takes effect, and a tap made before
+            // the grant may never get events.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.accessibilityGrantDelay) {
                 guard let self, self.isEnabled else { return }
-                self.remove()  // a tap made before the grant may never get events
+                self.remove()
                 self.install()
             }
         }
@@ -68,21 +80,25 @@ final class VolumeKeys {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
         }
-        guard let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return pass }  // aux control buttons
-        let key: Key
-        switch (ns.data1 & 0xFFFF_0000) >> 16 {
-        case 0: key = .up       // NX_KEYTYPE_SOUND_UP
-        case 1: key = .down     // NX_KEYTYPE_SOUND_DOWN
-        case 7: key = .mute     // NX_KEYTYPE_MUTE
-        case 2: key = .brightnessUp    // NX_KEYTYPE_BRIGHTNESS_UP
-        case 3: key = .brightnessDown  // NX_KEYTYPE_BRIGHTNESS_DOWN
-        case 21: key = .keyboardUp     // NX_KEYTYPE_ILLUMINATION_UP
-        case 22: key = .keyboardDown   // NX_KEYTYPE_ILLUMINATION_DOWN
-        default: return pass
-        }
-        let modifiers = ns.modifierFlags.intersection([.option, .shift])
-        if modifiers == .option { return pass }  // ⌥ + the key opens its settings pane
-        let down = (ns.data1 & 0xFF00) >> 8 == 0xA  // key down (and repeats)
+        guard let nsEvent = NSEvent(cgEvent: event), nsEvent.subtype.rawValue == Self.auxControlButtonsSubtype,
+              let key = Self.key(forCode: (nsEvent.data1 & Self.keyCodeMask) >> Self.keyCodeShift) else { return pass }
+        let modifiers = nsEvent.modifierFlags.intersection([.option, .shift])
+        // Option plus the key opens its System Settings pane.
+        if modifiers == .option { return pass }
+        let down = (nsEvent.data1 & Self.keyStateMask) >> Self.keyStateShift == Self.keyDownState
         return handler(key, down, modifiers == [.option, .shift]) ? nil : pass
+    }
+
+    private static func key(forCode code: Int) -> Key? {
+        switch code {
+        case soundUp: return .up
+        case soundDown: return .down
+        case mute: return .mute
+        case brightnessUp: return .brightnessUp
+        case brightnessDown: return .brightnessDown
+        case illuminationUp: return .keyboardUp
+        case illuminationDown: return .keyboardDown
+        default: return nil
+        }
     }
 }

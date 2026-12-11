@@ -1,17 +1,16 @@
 import CoreAudio
 import Foundation
 
-/// Routes one app's audio through a gain stage: a process tap (which mutes the
-/// app's normal output while it is being read) feeding a private aggregate
-/// device whose IOProc writes the scaled signal to the real output device.
-/// With a system-wide description it does the same for every other process.
+// A process tap (muting the app's normal output while read) feeds a private aggregate device
+// whose IOProc writes the scaled signal to the real output.
 final class AppTap {
+    private static let bytesPerSample = 4
+
     private var description: CATapDescription
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    /// Target gain, written by the UI and read by the IO thread (aligned 32-bit
-    /// loads/stores are atomic on Apple silicon and x86).
+    // Written by the UI, read by the IO thread; aligned 32-bit loads and stores are atomic.
     private let gain = UnsafeMutablePointer<Float32>.allocate(capacity: 1)
 
     convenience init?(objects: [AudioObjectID], name: String, gain initial: Float) {
@@ -25,7 +24,8 @@ final class AppTap {
         self.description = description
         description.uuid = UUID()
         description.isPrivate = true
-        description.muteBehavior = .mutedWhenTapped  // if we stop reading, the app is audible again
+        // If Mixer stops reading, the app is audible again.
+        description.muteBehavior = .mutedWhenTapped
         guard AudioHardwareCreateProcessTap(description, &tapID) == noErr else {
             gain.deallocate()
             return nil
@@ -40,8 +40,6 @@ final class AppTap {
 
     func setGain(_ value: Float) { gain.pointee = value }
 
-    /// Re-targets the tap when the app spawns or loses helper processes (for a
-    /// system-wide tap, these are the processes it leaves out).
     func setObjects(_ objects: [AudioObjectID]) {
         guard objects != description.processes else { return }
         description.processes = objects
@@ -50,7 +48,6 @@ final class AppTap {
         AudioObjectSetPropertyData(tapID, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CATapDescription>>.size), &ref)
     }
 
-    /// Builds the aggregate on `device` and starts audio flowing.
     @discardableResult
     func attach(to device: AudioObjectID) -> Bool {
         detach()
@@ -72,9 +69,10 @@ final class AppTap {
             aggregateID = AudioObjectID(kAudioObjectUnknown)
             return false
         }
-        // The output device's own input streams (e.g. a headset mic) precede the tap's.
-        let skip = HAL.bufferCount(device, kAudioObjectPropertyScopeInput)
-        guard AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, Self.render(gain, skip: skip)) == noErr,
+        // The output device's own input streams (e.g. a headset mic) come before the tap's.
+        let deviceInputBuffers = HAL.bufferCount(device, kAudioObjectPropertyScopeInput)
+        guard AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil,
+                                                 Self.render(gain, skip: deviceInputBuffers)) == noErr,
               AudioDeviceStart(aggregateID, procID) == noErr else {
             detach()
             return false
@@ -94,64 +92,71 @@ final class AppTap {
         }
     }
 
-    /// The real-time render callback. No allocation, locks or ObjC/ARC traffic:
-    /// it only captures the gain pointer and a ramp state box.
+    // Real-time callback: no allocation, locks or ObjC/ARC traffic.
     static func render(_ target: UnsafeMutablePointer<Float32>, skip: Int) -> AudioDeviceIOBlock {
         var current = target.pointee
+        let bytesPerSample = Self.bytesPerSample
         return { _, inData, _, outData, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
             let outputs = UnsafeMutableAudioBufferListPointer(outData)
 
-            // First two output channels, wherever they live (interleaved or not).
-            var o0: UnsafeMutablePointer<Float32>?, o1: UnsafeMutablePointer<Float32>?
-            var os0 = 0, os1 = 0, outFrames = Int.max
+            var left: UnsafeMutablePointer<Float32>?, right: UnsafeMutablePointer<Float32>?
+            var leftStride = 0, rightStride = 0, outFrames = Int.max
             for buffer in outputs {
                 guard let data = buffer.mData else { continue }
                 memset(data, 0, Int(buffer.mDataByteSize))
                 let channels = Int(buffer.mNumberChannels)
                 guard channels > 0 else { continue }
                 let base = data.assumingMemoryBound(to: Float32.self)
-                outFrames = min(outFrames, Int(buffer.mDataByteSize) / (4 * channels))
-                for c in 0..<min(channels, 2) {
-                    if o0 == nil { o0 = base + c; os0 = channels } else if o1 == nil { o1 = base + c; os1 = channels }
-                }
-            }
-
-            // First two tap channels.
-            var i0: UnsafeMutablePointer<Float32>?, i1: UnsafeMutablePointer<Float32>?
-            var is0 = 0, is1 = 0, inFrames = Int.max
-            if inputs.count > skip {
-                for index in skip..<inputs.count where i1 == nil {
-                    let buffer = inputs[index]
-                    let channels = Int(buffer.mNumberChannels)
-                    guard let data = buffer.mData, channels > 0 else { continue }
-                    let base = data.assumingMemoryBound(to: Float32.self)
-                    inFrames = min(inFrames, Int(buffer.mDataByteSize) / (4 * channels))
-                    for c in 0..<min(channels, 2) {
-                        if i0 == nil { i0 = base + c; is0 = channels } else if i1 == nil { i1 = base + c; is1 = channels }
+                outFrames = min(outFrames, Int(buffer.mDataByteSize) / (bytesPerSample * channels))
+                for channel in 0..<min(channels, 2) {
+                    if left == nil {
+                        left = base + channel; leftStride = channels
+                    } else if right == nil {
+                        right = base + channel; rightStride = channels
                     }
                 }
             }
 
-            guard let out0 = o0, let in0 = i0 else { return }
-            let in1 = i1 ?? in0, inStride1 = i1 == nil ? is0 : is1
+            var tapLeft: UnsafeMutablePointer<Float32>?, tapRight: UnsafeMutablePointer<Float32>?
+            var tapLeftStride = 0, tapRightStride = 0, inFrames = Int.max
+            if inputs.count > skip {
+                for index in skip..<inputs.count where tapRight == nil {
+                    let buffer = inputs[index]
+                    let channels = Int(buffer.mNumberChannels)
+                    guard let data = buffer.mData, channels > 0 else { continue }
+                    let base = data.assumingMemoryBound(to: Float32.self)
+                    inFrames = min(inFrames, Int(buffer.mDataByteSize) / (bytesPerSample * channels))
+                    for channel in 0..<min(channels, 2) {
+                        if tapLeft == nil {
+                            tapLeft = base + channel; tapLeftStride = channels
+                        } else if tapRight == nil {
+                            tapRight = base + channel; tapRightStride = channels
+                        }
+                    }
+                }
+            }
+
+            guard let outLeft = left, let inLeft = tapLeft else { return }
+            let inRight = tapRight ?? inLeft
+            let inRightStride = tapRight == nil ? tapLeftStride : tapRightStride
             let frames = min(outFrames, inFrames)
             guard frames > 0 else { return }
 
-            // Linear ramp to the new gain across the buffer avoids zipper noise.
+            // A linear ramp to the new gain across the buffer avoids zipper noise.
             let goal = target.pointee
             let step = (goal - current) / Float32(frames)
-            var g = current
-            if let out1 = o1 {
-                for f in 0..<frames {
-                    out0[f * os0] = in0[f * is0] * g
-                    out1[f * os1] = in1[f * inStride1] * g
-                    g += step
+            var frameGain = current
+            if let outRight = right {
+                for frame in 0..<frames {
+                    outLeft[frame * leftStride] = inLeft[frame * tapLeftStride] * frameGain
+                    outRight[frame * rightStride] = inRight[frame * inRightStride] * frameGain
+                    frameGain += step
                 }
             } else {
-                for f in 0..<frames {
-                    out0[f * os0] = (in0[f * is0] + in1[f * inStride1]) * 0.5 * g
-                    g += step
+                for frame in 0..<frames {
+                    outLeft[frame * leftStride] = (inLeft[frame * tapLeftStride] + inRight[frame * inRightStride]) * 0.5 * frameGain
+                    frameGain += step
                 }
             }
             current = goal

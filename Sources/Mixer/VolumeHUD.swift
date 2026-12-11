@@ -1,14 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// The macOS 27.2 volume banner, redrawn because ControlCenter only shows its
-/// own for entitled Apple clients: a 307×66 pt glass capsule 10 pt under the
-/// right end of the menu bar, with a speaker glyph and a 16-segment level.
-/// The classic style lays the same glass and motion out as the pre-Tahoe HUD.
+// The macOS 27.2 volume banner, redrawn because ControlCenter only shows its own for entitled Apple
+// clients. Banner values were read from ControlCenter, classic HUD values from OSDUIHelper.
 final class VolumeHUD: NSObject {
     enum Style { case banner, classic }
     enum Kind { case volume, brightness, keyboard }
-    /// Takes effect the next time the HUD appears.
     var style = Style.banner
 
     private let panel: NSPanel
@@ -17,15 +14,24 @@ final class VolumeHUD: NSObject {
     private var link: CADisplayLink?
     private var spring = Spring()
 
-    /// Room around the glass, as in the banner's own window: its edges refract
-    /// what lies just outside them, which a window cut at the glass can't see.
+    // Room around the glass, as in the banner's own window: its edges refract what lies just outside.
     private static let margin = NSEdgeInsets(top: 10, left: 30, bottom: 75, right: 30)
     private static let size = NSSize(width: 307, height: 66)
+    private static let bannerRightInset: CGFloat = 10
     static let classicMargin: CGFloat = 20
     static let classicSize: CGFloat = 200
+    private static let classicBottomOffset: CGFloat = 140
+    private static let initialPanelSide: CGFloat = 100
+    private static let fillSpringDuration = 0.15
+    private static let hideDelay: Double = 1
+    private static let settleDistance = 0.0005
+    private static let settleVelocity = 0.01
+    private static let refractionMargin = 4.7124
+    // The glass rim outlasts the neutral settings, so the window fades in faster than they change.
+    private static let windowFadeInRate: Double = 4
 
     override init() {
-        let frame = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let frame = NSRect(x: 0, y: 0, width: Self.initialPanelSide, height: Self.initialPanelSide)
         panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: true)
         panel.isOpaque = false
@@ -54,7 +60,7 @@ final class VolumeHUD: NSObject {
         level.kind = kind
         level.value = value
         if shown {
-            withAnimation(.spring(duration: 0.15, bounce: 0)) { level.fill = value }  // fitted from ControlCenter
+            withAnimation(.spring(duration: Self.fillSpringDuration, bounce: 0)) { level.fill = value }
         } else {
             level.fill = value
         }
@@ -70,43 +76,51 @@ final class VolumeHUD: NSObject {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.animate(to: 0) }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hideDelay, execute: work)
     }
 
-    /// The banner hangs under the right end of the menu bar of the main screen;
-    /// the classic HUD sits centred 140 pt above the bottom of the screen under the pointer.
     private func place() {
         level.classic = style == .classic
         if level.classic {
             let mouse = NSEvent.mouseLocation, side = Self.classicSize + 2 * Self.classicMargin
             guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
             else { return }
-            panel.setFrame(NSRect(x: (screen.frame.midX - side / 2).rounded(), y: screen.frame.minY + 140 - Self.classicMargin,
+            panel.setFrame(NSRect(x: (screen.frame.midX - side / 2).rounded(),
+                                  y: screen.frame.minY + Self.classicBottomOffset - Self.classicMargin,
                                   width: side, height: side), display: false)
         } else if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let margin = Self.margin, area = screen.visibleFrame  // its top is the bottom of the menu bar
+            // visibleFrame's top is the bottom of the menu bar.
+            let margin = Self.margin, area = screen.visibleFrame
             let height = margin.bottom + Self.size.height + margin.top
-            panel.setFrame(NSRect(x: screen.frame.maxX - 10 - Self.size.width - margin.left, y: area.maxY - height,
+            panel.setFrame(NSRect(x: screen.frame.maxX - Self.bannerRightInset - Self.size.width - margin.left,
+                                  y: area.maxY - height,
                                   width: margin.left + Self.size.width + margin.right, height: height), display: false)
         }
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
-    private static func end(_ value: CGFloat) -> Int { value <= 0 ? -1 : value >= 1 ? 1 : 0 }
+    private static func end(_ value: CGFloat) -> Int {
+        if value <= 0 { return -1 }
+        if value >= 1 { return 1 }
+        return 0
+    }
 
-    /// The banner comes and goes as one progress value on SwiftUI's default
-    /// spring (critically damped, 0.5 s response): its glass materializes
-    /// (every setting from neutral to its own), the highlight and content fade
-    /// in, and it grows from 90% around the window's top centre. All sampled
-    /// from ControlCenter while it animated.
+    // One progress value on SwiftUI's default spring (critically damped, 0.5 s response) drives the
+    // banner's glass, highlight, fade and growth, as sampled from ControlCenter while it animated.
     private struct Spring {
         static let omega = 2 * Double.pi / 0.5
         var from = 0.0, velocity = 0.0, target = 0.0, start = CACurrentMediaTime()
 
-        func state(at time: CFTimeInterval) -> (value: Double, velocity: Double) {
-            let t = time - start, x = from - target, decay = exp(-Self.omega * t)
-            let k = velocity + Self.omega * x
-            return (target + (x + k * t) * decay, (velocity - Self.omega * k * t) * decay)
+        struct State {
+            let value: Double
+            let velocity: Double
+        }
+
+        func state(at time: CFTimeInterval) -> State {
+            let elapsed = time - start, displacement = from - target, decay = exp(-Self.omega * elapsed)
+            let coefficient = velocity + Self.omega * displacement
+            return State(value: target + (displacement + coefficient * elapsed) * decay,
+                         velocity: (velocity - Self.omega * coefficient * elapsed) * decay)
         }
     }
 
@@ -121,19 +135,18 @@ final class VolumeHUD: NSObject {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        let (value, velocity) = spring.state(at: link.targetTimestamp)
-        guard abs(value - spring.target) < 0.0005 && abs(velocity) < 0.01 else { return apply(value) }
+        let state = spring.state(at: link.targetTimestamp)
+        guard abs(state.value - spring.target) < Self.settleDistance && abs(state.velocity) < Self.settleVelocity
+        else { return apply(state.value) }
         apply(spring.target)
         link.invalidate()
         self.link = nil
         if spring.target == 0 { panel.orderOut(nil) }
     }
 
-    /// The banner's glass settings, read from ControlCenter on macOS 27.2: no
-    /// blur, stronger refraction reaching 4.7 pt past the edge, and a key/fill
-    /// highlight that SwiftUI's `.clear` glass leaves off in a non-key window.
-    /// The `materializing` ones run from the neutral value to this one as it appears.
-    /// The layers and filters are private; anything not found keeps its stock look.
+    // Read from ControlCenter on macOS 27.2: no blur, stronger refraction reaching 4.7 pt past the edge,
+    // and the key/fill highlight `.clear` glass leaves off in a non-key window. The layers and filters
+    // are private; anything not found keeps its stock look.
     private static let glassSettings: [String: Double] = [
         "inputBlurRadius": 0, "inputBlurOpacity0": 0, "inputBlurOpacity1": 0, "inputBlurOpacity2": 0, "inputBlurOpacity3": 0,
         "inputBlurDistance0": -100, "inputBlurDistance1": -1, "inputBlurDistance2": 0, "inputBlurDistance3": 0,
@@ -147,12 +160,23 @@ final class VolumeHUD: NSObject {
         "inputKeyFillHighlightSpread": 1.308996938995747, "inputKeyFillHighlightSpreadSDR": 1.308996938995747,
         "inputSDRGradientDistance0": 0, "inputSDRGradientDistance1": 0, "inputShadowOpacity": 0,
     ]
-    private static let materializing: [String: (neutral: Double, value: Double)] = [
-        "inputInnerRefractionAmount": (0, -80), "inputInnerRefractionHeight": (0, 14.85),
-        "inputOuterRefractionAmount": (0, 4.7124), "inputOuterRefractionHeight": (0, 2.3562),
-        "inputRefractionOpacity": (0, 0.1525), "inputFaceOpacity": (0, 1),
-        "inputFaceColorMatrixBlack": (0, 0.125), "inputFaceColorMatrixWhite": (1, 0.8),
-        "inputFaceColorMatrixSaturation": (1, 1.2),
+
+    private struct Materializing {
+        let neutral: Double
+        let value: Double
+    }
+
+    // These run from the neutral value to the banner's own as it appears.
+    private static let materializing: [String: Materializing] = [
+        "inputInnerRefractionAmount": Materializing(neutral: 0, value: -80),
+        "inputInnerRefractionHeight": Materializing(neutral: 0, value: 14.85),
+        "inputOuterRefractionAmount": Materializing(neutral: 0, value: 4.7124),
+        "inputOuterRefractionHeight": Materializing(neutral: 0, value: 2.3562),
+        "inputRefractionOpacity": Materializing(neutral: 0, value: 0.1525),
+        "inputFaceOpacity": Materializing(neutral: 0, value: 1),
+        "inputFaceColorMatrixBlack": Materializing(neutral: 0, value: 0.125),
+        "inputFaceColorMatrixWhite": Materializing(neutral: 1, value: 0.8),
+        "inputFaceColorMatrixSaturation": Materializing(neutral: 1, value: 1.2),
     ]
     private static var highlightMatrix: [Float] = [1.3192, -0.0478, -0.0047, 0, 0.2, -0.0142, 1.2856, -0.0048, 0, 0.2,
                                                    -0.0142, -0.0476, 1.3285, 0, 0.2, 0, 0, 0, 1, 0]
@@ -160,8 +184,6 @@ final class VolumeHUD: NSObject {
     private weak var backdrop: CALayer?
     private weak var highlight: CALayer?
 
-    /// Finds SwiftUI's glass layers: the backdrop with the glass filter and
-    /// the shape layer that draws the key/fill highlight.
     private func findGlass() {
         func layers(_ layer: CALayer) -> [CALayer] { [layer] + (layer.sublayers ?? []).flatMap(layers) }
         guard let root = panel.contentView?.layer else { return }
@@ -169,7 +191,7 @@ final class VolumeHUD: NSObject {
             switch String(describing: type(of: layer)) {
             case "CABackdropLayer" where layer.filters?.contains(where: { "\($0)" == "glassBackground" }) == true:
                 backdrop = layer
-                layer.setValue(4.7124, forKey: "marginWidth")
+                layer.setValue(Self.refractionMargin, forKey: "marginWidth")
             case "CASDFLayer" where (layer.value(forKey: "effect") as? NSObject).map({ "\(type(of: $0))" }) == "CASDFKeyFillHighlightEffect":
                 highlight = layer
                 layer.opacity = 1
@@ -182,7 +204,7 @@ final class VolumeHUD: NSObject {
         }
     }
 
-    /// Core Animation ignores edits to filters and effects it has committed, so swap in copies.
+    // Core Animation ignores edits to filters and effects it has committed, so swap in copies.
     private static func copies(_ filters: [Any]?, _ name: String, _ edit: (NSObject) -> Void) -> [Any]? {
         filters?.map { filter in
             guard "\(filter)" == name, let copy = (filter as? NSObject)?.copy() as? NSObject else { return filter }
@@ -196,20 +218,23 @@ final class VolumeHUD: NSObject {
         CATransaction.setDisableActions(true)
         // SwiftUI rewrites its glass filter when it updates, so let it go first.
         level.progress = progress
-        panel.alphaValue = min(1, 4 * progress)  // the glass rim outlasts the neutral settings
+        panel.alphaValue = min(1, Self.windowFadeInRate * progress)
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.displayIfNeeded()
         if backdrop?.superlayer == nil || highlight?.superlayer == nil { findGlass() }
         backdrop?.filters = Self.copies(backdrop?.filters, "glassBackground") { copy in
             for (key, value) in Self.glassSettings { copy.setValue(value, forKey: key) }
-            for (key, (neutral, value)) in Self.materializing { copy.setValue(neutral + (value - neutral) * progress, forKey: key) }
+            for (key, setting) in Self.materializing {
+                copy.setValue(setting.neutral + (setting.value - setting.neutral) * progress, forKey: key)
+            }
             copy.setValue(CGColor(gray: 0, alpha: 0), forKey: "inputFaceColorMatrixFillColor")
         }
         if let highlight, let effect = (highlight.value(forKey: "effect") as? NSObject)?.copy() as? NSObject {
             effect.setValue(CGColor(gray: 1, alpha: progress), forKey: "keyColor")
             effect.setValue(CGColor(gray: 1, alpha: progress), forKey: "fillColor")
             highlight.setValue(effect, forKey: "effect")
-            highlight.opacity = 1  // SwiftUI keeps it at 0 outside the key window
+            // SwiftUI keeps it at 0 outside the key window.
+            highlight.opacity = 1
         }
         CATransaction.commit()
     }
@@ -218,45 +243,57 @@ final class VolumeHUD: NSObject {
 @Observable private final class HUDLevel {
     var classic = false
     var kind = VolumeHUD.Kind.volume
-    var value: CGFloat = 0  // 0 when muted; picks the glyph at once
-    var fill: CGFloat = 0  // springs to `value` while the banner is up
+    var value: CGFloat = 0
+    var fill: CGFloat = 0
     var bounces = 0
-    var progress = 0.0  // of the banner coming in, for the content's fade
+    var progress = 0.0
 }
 
-/// Speaker glyph and the 16-segment level inside the glass, laid out like the
-/// banner's own SwiftUI view (frames read from ControlCenter). Inside the
-/// glass, `.tertiary` gets the banner's vibrancy: the backdrop plus 0.11.
+// Laid out like the banner's own SwiftUI view. Inside the glass, `.tertiary` gets the banner's
+// vibrancy: the backdrop plus 0.11.
 private struct BannerView: View {
     let level: HUDLevel
     let margin: EdgeInsets
+
+    private static let glyphPointSize: CGFloat = 26
+    private static let glyphFrame = CGSize(width: 100, height: 66)
+    private static let glyphLeading: CGFloat = 16
+    private static let mutedGlyphDrop: CGFloat = 1
+    private static let trackCornerRadius: CGFloat = 2
+    private static let trackWidth: CGFloat = 214
+    private static let trackHeight: CGFloat = 4
+    private static let trackOrigin = CGPoint(x: 62, y: 31)
+    private static let bannerSize = CGSize(width: 307, height: 66)
+    private static let appearScale = 0.9
+    private static let appearScaleGrowth = 0.1
 
     var body: some View {
         let value = level.value
         let content = ZStack(alignment: .topLeading) {
             Color.clear
             Image(systemName: Self.symbol(value))
-                .font(.system(size: 26, weight: .regular))
+                .font(.system(size: Self.glyphPointSize, weight: .regular))
                 .foregroundStyle(.white)
-                .contentTransition(.identity)  // waves swap at once
+                .contentTransition(.identity)
                 .symbolEffect(.bounce.up.byLayer, value: level.bounces)
-                .frame(width: 100, height: 66, alignment: .leading)  // left edge pinned, as the waves come and go
-                .offset(x: 16, y: value <= 0 ? 1 : 0)  // the slashed speaker sits a point lower
+                // Left edge pinned as the waves come and go.
+                .frame(width: Self.glyphFrame.width, height: Self.glyphFrame.height, alignment: .leading)
+                .offset(x: Self.glyphLeading, y: value <= 0 ? Self.mutedGlyphDrop : 0)
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous).fill(.tertiary)
-                Rectangle().fill(.white).frame(width: (214 * level.fill * 2).rounded() / 2)  // to the pixel at rest
+                RoundedRectangle(cornerRadius: Self.trackCornerRadius, style: .continuous).fill(.tertiary)
+                // Pixel-rounded so the fill ends on a pixel at rest.
+                Rectangle().fill(.white).frame(width: (Self.trackWidth * level.fill * 2).rounded() / 2)
             }
-            .frame(width: 214, height: 4)
-            .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+            .frame(width: Self.trackWidth, height: Self.trackHeight)
+            .clipShape(RoundedRectangle(cornerRadius: Self.trackCornerRadius, style: .continuous))
             .mask(Segments())
-            .offset(x: 62, y: 31)
+            .offset(x: Self.trackOrigin.x, y: Self.trackOrigin.y)
         }
         .opacity(level.progress)
-        .frame(width: 307, height: 66)
+        .frame(width: Self.bannerSize.width, height: Self.bannerSize.height)
         .environment(\.colorScheme, .dark)
-        // Grows from 90% around the window's top centre, as the banner does;
-        // a layer transform above SwiftUI would scale the glass shape less than its content.
-        let scale = 0.9 + 0.1 * level.progress
+        // A layer transform above SwiftUI would scale the glass shape less than its content.
+        let scale = Self.appearScale + Self.appearScaleGrowth * level.progress
         if #available(macOS 26, *) {
             content.glassEffect(.clear, in: Capsule()).padding(margin).scaleEffect(scale, anchor: .top)
         } else {
@@ -264,21 +301,25 @@ private struct BannerView: View {
         }
     }
 
-    /// The waves follow the level in thirds.
     static func symbol(_ value: CGFloat) -> String {
-        value <= 0 ? "speaker.slash.fill"
-            : value <= 1.0 / 3 ? "speaker.wave.1.fill" : value <= 2.0 / 3 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
+        if value <= 0 { return "speaker.slash.fill" }
+        if value <= 1.0 / 3 { return "speaker.wave.1.fill" }
+        if value <= 2.0 / 3 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
     }
 }
 
-/// 16 cells of 214/16 pt; each after the first gives up its leading point to the gap.
+// Each cell after the first gives up its leading point to the gap.
 private struct Segments: Shape {
+    private static let segmentCount = 16
+
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let cell = rect.width / 16
-        for i in 0..<16 {
-            let lead: CGFloat = i == 0 ? 0 : 1
-            path.addRect(CGRect(x: rect.minX + cell * CGFloat(i) + lead, y: rect.minY, width: cell - lead, height: rect.height))
+        let cell = rect.width / CGFloat(Self.segmentCount)
+        for index in 0..<Self.segmentCount {
+            let lead: CGFloat = index == 0 ? 0 : 1
+            path.addRect(CGRect(x: rect.minX + cell * CGFloat(index) + lead, y: rect.minY,
+                                width: cell - lead, height: rect.height))
         }
         return path
     }
@@ -293,12 +334,27 @@ private struct HUDView: View {
     }
 }
 
-/// The pre-Tahoe HUD's layout, measured from OSDUIHelper (still shipped, no
-/// longer used): a 200 pt square with 18 pt continuous corners, the glyph in
-/// the upper part and a 161×8 pt track at (20, 172) holding 16 cells of 9×6 pt
-/// on a 10 pt pitch. Glass, glyphs and motion are the banner's.
+// The pre-Tahoe HUD as measured from OSDUIHelper (still shipped, no longer used). Glass, glyphs and
+// motion are the banner's.
 private struct ClassicView: View {
     let level: HUDLevel
+
+    private static let brightnessPointSize: CGFloat = 107
+    private static let brightnessFrameHeight: CGFloat = 174
+    private static let keyboardPointSize: CGFloat = 92
+    private static let keyboardFrameHeight: CGFloat = 162
+    private static let keyboardOffMaskWidth: CGFloat = 56
+    private static let keyboardOffMaskOffset: CGFloat = 92
+    private static let volumePointSize: CGFloat = 77
+    private static let volumeFrameHeight: CGFloat = 177
+    private static let volumeGlyphLeading: CGFloat = 38.5
+    private static let mutedGlyphDrop: CGFloat = 3
+    private static let trackShadeOpacity = 0.3
+    private static let trackSize = CGSize(width: 161, height: 8)
+    private static let trackOrigin = CGPoint(x: 20, y: 172)
+    private static let cornerRadius: CGFloat = 18
+    private static let appearScale = 0.9
+    private static let appearScaleGrowth = 0.1
 
     var body: some View {
         let value = level.value, side = VolumeHUD.classicSize
@@ -308,37 +364,41 @@ private struct ClassicView: View {
                 switch level.kind {
                 case .brightness:
                     Image(systemName: "sun.max")
-                        .font(.system(size: 107, weight: .regular))
-                        .frame(width: side, height: 174)  // centred on (100, 87)
+                        .font(.system(size: Self.brightnessPointSize, weight: .regular))
+                        .frame(width: side, height: Self.brightnessFrameHeight)
                 case .keyboard:
                     // The old HUD's kBright; at 0 its kBrightOff keeps only the middle bar.
                     Image(systemName: "light.max")
-                        .font(.system(size: 92, weight: .regular))
-                        .frame(width: side, height: 162)  // centred on (100, 81)
+                        .font(.system(size: Self.keyboardPointSize, weight: .regular))
+                        .frame(width: side, height: Self.keyboardFrameHeight)
                         .mask(alignment: .top) {
                             let off = value <= 0
-                            Rectangle().frame(width: off ? 56 : side, height: side).offset(y: off ? 92 : 0)
+                            Rectangle().frame(width: off ? Self.keyboardOffMaskWidth : side, height: side)
+                                .offset(y: off ? Self.keyboardOffMaskOffset : 0)
                         }
                 case .volume:
-                    // Speaker's left edge pinned as the waves come and go; the
-                    // slashed one is centred like the old muted glyph. Centred at y 88.5.
+                    // The speaker's left edge stays pinned; the slashed one is centred like the old muted glyph.
                     Image(systemName: BannerView.symbol(value))
-                        .font(.system(size: 77, weight: .regular))
-                        .frame(width: side, height: 177, alignment: value <= 0 ? .center : .leading)
-                        .offset(x: value <= 0 ? 0 : 38.5, y: value <= 0 ? 3 : 0)
+                        .font(.system(size: Self.volumePointSize, weight: .regular))
+                        .frame(width: side, height: Self.volumeFrameHeight, alignment: value <= 0 ? .center : .leading)
+                        .offset(x: value <= 0 ? 0 : Self.volumeGlyphLeading, y: value <= 0 ? Self.mutedGlyphDrop : 0)
                 }
             }
             .foregroundStyle(.white)
             .contentTransition(.identity)
             .symbolEffect(.bounce.up.byLayer, value: level.bounces)
-            Rectangle().fill(.black.opacity(0.3)).frame(width: 161, height: 8).offset(x: 20, y: 172)
-            Cells(fill: level.fill).fill(.white).frame(width: 161, height: 8).offset(x: 20, y: 172)
+            Rectangle().fill(.black.opacity(Self.trackShadeOpacity))
+                .frame(width: Self.trackSize.width, height: Self.trackSize.height)
+                .offset(x: Self.trackOrigin.x, y: Self.trackOrigin.y)
+            Cells(fill: level.fill).fill(.white)
+                .frame(width: Self.trackSize.width, height: Self.trackSize.height)
+                .offset(x: Self.trackOrigin.x, y: Self.trackOrigin.y)
         }
         .opacity(level.progress)
         .frame(width: side, height: side)
         .environment(\.colorScheme, .dark)
-        let scale = 0.9 + 0.1 * level.progress
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let scale = Self.appearScale + Self.appearScaleGrowth * level.progress
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
         if #available(macOS 26, *) {
             content.glassEffect(.clear, in: shape).padding(VolumeHUD.classicMargin).scaleEffect(scale)
         } else {
@@ -347,7 +407,7 @@ private struct ClassicView: View {
     }
 }
 
-/// The classic track's 16 cells, filled from the left in quarter cells.
+// Filled from the left in quarter cells.
 private struct Cells: Shape {
     var fill: CGFloat
     var animatableData: CGFloat {
@@ -355,13 +415,21 @@ private struct Cells: Shape {
         set { fill = newValue }
     }
 
+    private static let cellCount = 16
+    private static let quarterCells: CGFloat = 64
+    private static let quartersPerCell: CGFloat = 4
+    private static let cellWidth: CGFloat = 9
+    private static let cellPitch: CGFloat = 10
+    private static let cellHeight: CGFloat = 6
+
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let filled = (fill * 64).rounded() / 4
-        for i in 0..<16 {
-            let width = min(max(filled - CGFloat(i), 0), 1) * 9
+        let filled = (fill * Self.quarterCells).rounded() / Self.quartersPerCell
+        for index in 0..<Self.cellCount {
+            let width = min(max(filled - CGFloat(index), 0), 1) * Self.cellWidth
             guard width > 0 else { break }
-            path.addRect(CGRect(x: rect.minX + 1 + 10 * CGFloat(i), y: rect.minY + 1, width: (width * 2).rounded(.down) / 2, height: 6))
+            path.addRect(CGRect(x: rect.minX + 1 + Self.cellPitch * CGFloat(index), y: rect.minY + 1,
+                                width: (width * 2).rounded(.down) / 2, height: Self.cellHeight))
         }
         return path
     }
