@@ -27,7 +27,6 @@ final class AppTap {
         // If Mixer stops reading, the app is audible again.
         description.muteBehavior = .mutedWhenTapped
         guard AudioHardwareCreateProcessTap(description, &tapID) == noErr else {
-            gain.deallocate()
             return nil
         }
     }
